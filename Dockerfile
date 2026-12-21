@@ -6,7 +6,6 @@ WORKDIR /build
 RUN apk add --no-cache git
 
 COPY go.mod go.sum* ./
-
 RUN go mod download
 
 COPY cmd/ ./cmd/
@@ -20,19 +19,17 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
 # Runtime stage
 FROM alpine:3.25.1
 
-RUN apk update && apk upgrade --no-cache && \
+RUN apk upgrade --no-cache && \
     apk add --no-cache \
-            ca-certificates \
-            git \
-            bash \
-            tzdata \
-            busybox-suid \
-            docker-cli \
-            && rm -rf /var/cache/apk/*
+        ca-certificates \
+        git \
+        tzdata \
+        bash \
+        docker-cli \
+        && rm -rf /var/cache/apk/*
 
 COPY --from=builder /crowdsec-sync /usr/local/bin/crowdsec-sync
 
-# Set timezone
 ENV TZ=UTC
 
 RUN addgroup -S crowdsync && \
@@ -40,8 +37,9 @@ RUN addgroup -S crowdsync && \
     mkdir -p /data/repository /data/synced && \
     chown -R crowdsync:crowdsync /data
 
-WORKDIR /app
-
-USER sync
+USER crowdsync
 
 ENTRYPOINT ["/usr/local/bin/crowdsec-sync"]
+
+HEALTHCHECK --interval=60s --timeout=5s --start-period=120s --retries=3 \
+    CMD test -d /data/repository/.git && test -d /data/synced || exit 1
