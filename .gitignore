@@ -105,3 +105,6 @@ go.work.sum
 .env
 
 /data/
+.idea/
+.vscode/
+*.iml
