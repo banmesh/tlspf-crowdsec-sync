@@ -535,13 +535,13 @@ func applyToCrowdSec(ctx context.Context, cfg Config) error {
 
 	log.Println("Applying new files to CrowdSec...")
 
-	// Determine the source tree. The GitHub repo has a top-level `crowdsec/`
-	// directory; /etc/crowdsec is already the CrowdSec root, so strip that prefix.
+	// The GitHub repo has a top-level `crowdsec/` directory; /etc/crowdsec is
+	// already the CrowdSec root, so strip that prefix.
 	src := cfg.SyncDir
 	if _, err := os.Stat(filepath.Join(cfg.SyncDir, "crowdsec")); err == nil {
 		src = filepath.Join(cfg.SyncDir, "crowdsec")
-		log.Printf("Using source root: %s", src)
 	}
+	log.Printf("Using source root: %s", src)
 
 	// 1. Pre-apply validation (skippable for dummy tests)
 	if cfg.CrowdSecMode != "none" {
@@ -563,7 +563,7 @@ func applyToCrowdSec(ctx context.Context, cfg Config) error {
 	}
 
 	// 3. Copy new files (never overwrite, never touch protected paths)
-	copied, err := applyNewFiles(cfg, cfg.SyncDir, cfg.CrowdSecDir)
+	copied, err := applyNewFiles(cfg, src, cfg.CrowdSecDir)
 	if err != nil {
 		log.Printf("apply failed: %v", err)
 		if cfg.DoBackup {
