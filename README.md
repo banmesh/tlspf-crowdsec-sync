@@ -33,6 +33,7 @@ services:
     image: mp0185/tlsfp-crowdsec-sync
     container_name: tlsfp-crowdsec-sync
     restart: unless-stopped
+    user: "1000:1000"
     env_file:
       - .env
     volumes:

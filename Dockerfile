@@ -27,6 +27,7 @@ RUN apk update && apk upgrade --no-cache && \
             bash \
             tzdata \
             busybox-suid \
+            docker-cli \
             && rm -rf /var/cache/apk/*
 
 COPY --from=builder /crowdsec-sync /usr/local/bin/crowdsec-sync
