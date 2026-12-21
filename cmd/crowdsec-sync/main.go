@@ -429,21 +429,31 @@ func applyNewFiles(cfg Config, src, dst string) ([]string, error) {
 
 		relSlash := filepath.ToSlash(rel)
 
-		if isProtected(relSlash, cfg.ProtectGlobs) {
-			log.Printf("protected, skipping: %s", relSlash)
+		// Directories are created on demand when a yaml file lands.
+		if info.IsDir() {
 			return nil
 		}
 
-		target := filepath.Join(dst, rel)
+		// Only sync CrowdSec configuration files. README, LICENSE, .env.example,
+		// protect.txt and anything else non-YAML stay in staging but are not
+		// applied to /etc/crowdsec.
+		ext := strings.ToLower(filepath.Ext(rel))
+		if ext != ".yaml" && ext != ".yml" {
+			log.Printf("not a yaml file, skipping: %s", relSlash)
+			return nil
+		}
 
-		if info.IsDir() {
-			return os.MkdirAll(target, 0755)
+		if isProtected(relSlash, cfg.ProtectGlobs) {
+			log.Printf("protected, skipping: %s", relSlash)
+			return nil
 		}
 
 		if info.Mode()&os.ModeSymlink != 0 {
 			log.Printf("skipping symlink in apply stage: %s", relSlash)
 			return nil
 		}
+
+		target := filepath.Join(dst, rel)
 
 		// Do not overwrite existing files.
 		if _, err := os.Stat(target); err == nil {
