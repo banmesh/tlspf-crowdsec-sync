@@ -1,0 +1,12 @@
+# CrowdSec core config — managed by CrowdSec itself
+config.yaml
+config.yaml.local
+
+# Hub-managed content — cscli hub owns these
+parsers/*
+scenarios/*
+collections/*
+acquis.d/*
+
+# Locally tuned profiles
+profiles.yaml

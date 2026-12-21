@@ -1,0 +1,26 @@
+services:
+  crowdsec-sync:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: crowdsec-sync
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/data
+    environment:
+      TZ: Europe/Vienna
+    healthcheck:
+      test: ["CMD", "sh", "-c", "test -d /data/repository/.git && test -d /data/synced"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
