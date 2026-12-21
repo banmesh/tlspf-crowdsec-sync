@@ -24,7 +24,20 @@ Copy .env.example to .env and set:
 GIT_REPOSITORY — source repo URL
 SYNC_INTERVAL — sync interval (e.g. 5m)
 ```
+## Docker Socket Group needed
 
+#### Docker socket on the host is typically owned by root:docker with permissions 0660. The sync container is running as a non-root user (likely the sync user), and this user is not in the host's docker group, so the kernel rejects access to the socket.
+
+#### Howto add the host's docker group GID via group_add
+
+#### Step 1: Get the docker group GID on the host
+
+```bash
+getent group docker | cut -d: -f3
+```
+#### The output will be a number, common values are 999, 998, 983, etc., depending on the system.
+
+#### Step 2: Change group_add value in docker-compose.yaml
 
 ### Docker Compose
 ```
@@ -34,6 +47,8 @@ services:
     container_name: tlsfp-crowdsec-sync
     restart: unless-stopped
     user: "1000:1000"
+    group_add:
+      - 996 # getent group docker | cut -d: -f3
     env_file:
       - .env
     volumes:

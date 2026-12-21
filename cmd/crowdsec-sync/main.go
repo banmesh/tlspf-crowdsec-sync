@@ -33,6 +33,9 @@ type Config struct {
 	BackupDir    string
 	ApplyOnSync  bool
 	ProtectGlobs []string
+
+	DoBackup  bool
+	DoRestart bool
 }
 
 func loadConfig() Config {
@@ -52,6 +55,8 @@ func loadConfig() Config {
 		BackupDir:    getEnv("CROWDSEC_BACKUP_DIR", "/data/crowdsec-backup"),
 		ApplyOnSync:  getBool("CROWDSEC_APPLY", false),
 		ProtectGlobs: loadProtectList(getEnv("CROWDSEC_PROTECT_FILE", "")),
+		DoBackup:     getBool("CROWDSEC_BACKUP", true),
+		DoRestart:    getBool("CROWDSEC_RESTART", true),
 	}
 }
 
@@ -520,24 +525,38 @@ func applyToCrowdSec(ctx context.Context, cfg Config) error {
 
 	log.Println("Applying new files to CrowdSec...")
 
-	// 1. Confirm CrowdSec is currently healthy before touching anything.
-	if err := validateCrowdSec(ctx, cfg); err != nil {
-		return fmt.Errorf("pre-apply validation failed (live untouched): %w", err)
+	// 1. Pre-apply validation (skippable for dummy tests)
+	if cfg.CrowdSecMode != "none" {
+		if err := validateCrowdSec(ctx, cfg); err != nil {
+			return fmt.Errorf("pre-apply validation failed (live untouched): %w", err)
+		}
+	} else {
+		log.Println("CrowdSec mode=none, skipping pre-apply validation")
 	}
 
-	// 2. Backup the live directory.
-	if err := backupDir(cfg.CrowdSecDir, cfg.BackupDir); err != nil {
-		return fmt.Errorf("backup failed: %w", err)
+	// 2. Backup (optional)
+	if cfg.DoBackup {
+		if err := backupDir(cfg.CrowdSecDir, cfg.BackupDir); err != nil {
+			return fmt.Errorf("backup failed: %w", err)
+		}
+		log.Printf("Backed up %s -> %s", cfg.CrowdSecDir, cfg.BackupDir)
+	} else {
+		log.Println("CROWDSEC_BACKUP=false, skipping backup")
 	}
 
-	// 3. Copy only files that don't already exist and aren't protected.
+	// 3. Copy new files (never overwrite, never touch protected paths)
 	copied, err := applyNewFiles(cfg, cfg.SyncDir, cfg.CrowdSecDir)
 	if err != nil {
-		log.Printf("apply failed, restoring backup: %v", err)
-		if rbErr := restoreDir(cfg.BackupDir, cfg.CrowdSecDir); rbErr != nil {
-			log.Printf("ROLLBACK FAILED: %v (backup at %s)", rbErr, cfg.BackupDir)
+		log.Printf("apply failed: %v", err)
+		if cfg.DoBackup {
+			log.Println("Restoring from backup...")
+			if rbErr := restoreDir(cfg.BackupDir, cfg.CrowdSecDir); rbErr != nil {
+				log.Printf("ROLLBACK FAILED: %v (backup at %s)", rbErr, cfg.BackupDir)
+			}
 		}
-		_ = restartCrowdSec(ctx, cfg)
+		if cfg.DoRestart && cfg.CrowdSecMode != "none" {
+			_ = restartCrowdSec(ctx, cfg)
+		}
 		return err
 	}
 
@@ -548,21 +567,41 @@ func applyToCrowdSec(ctx context.Context, cfg Config) error {
 
 	log.Printf("Applied %d new file(s): %v", len(copied), copied)
 
-	// 4. Validate with the new files in place.
-	if err := validateCrowdSec(ctx, cfg); err != nil {
-		log.Printf("post-apply validation failed, rolling back: %v", err)
-		if rbErr := restoreDir(cfg.BackupDir, cfg.CrowdSecDir); rbErr != nil {
-			log.Printf("ROLLBACK FAILED: %v (backup at %s)", rbErr, cfg.BackupDir)
+	// 4. Post-apply validation (skippable for dummy tests)
+	if cfg.CrowdSecMode != "none" {
+		if err := validateCrowdSec(ctx, cfg); err != nil {
+			log.Printf("post-apply validation failed, rolling back: %v", err)
+			if cfg.DoBackup {
+				if rbErr := restoreDir(cfg.BackupDir, cfg.CrowdSecDir); rbErr != nil {
+					log.Printf("ROLLBACK FAILED: %v (backup at %s)", rbErr, cfg.BackupDir)
+				}
+			}
+			if cfg.DoRestart {
+				_ = restartCrowdSec(ctx, cfg)
+			}
+			return fmt.Errorf("post-apply validation failed: %w", err)
 		}
-		_ = restartCrowdSec(ctx, cfg)
-		return fmt.Errorf("post-apply validation failed: %w", err)
+	} else {
+		log.Println("CrowdSec mode=none, skipping post-apply validation")
 	}
 
-	// 5. Reload; on failure, roll back and restart.
+	// 5. Reload (optional)
+	if !cfg.DoRestart {
+		log.Println("CROWDSEC_RESTART=false, skipping reload")
+		return nil
+	}
+
+	if cfg.CrowdSecMode == "none" {
+		log.Println("CrowdSec mode=none, skipping reload")
+		return nil
+	}
+
 	if err := reloadCrowdSec(ctx, cfg); err != nil {
 		log.Printf("reload failed, rolling back: %v", err)
-		if rbErr := restoreDir(cfg.BackupDir, cfg.CrowdSecDir); rbErr != nil {
-			log.Printf("ROLLBACK FAILED: %v (backup at %s)", rbErr, cfg.BackupDir)
+		if cfg.DoBackup {
+			if rbErr := restoreDir(cfg.BackupDir, cfg.CrowdSecDir); rbErr != nil {
+				log.Printf("ROLLBACK FAILED: %v (backup at %s)", rbErr, cfg.BackupDir)
+			}
 		}
 		_ = restartCrowdSec(ctx, cfg)
 		return fmt.Errorf("reload failed, rolled back: %w", err)
