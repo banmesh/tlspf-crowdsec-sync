@@ -94,12 +94,15 @@ func getEnv(key, fallback string) string {
 }
 
 func getInt(key string, def int) int {
-	if v := os.Getenv(key); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			return n
-		}
+	v := os.Getenv(key)
+	if v == "" {
+		return def
 	}
-	return def
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		log.Fatalf("Invalid %s: %v", key, err)
+	}
+	return n
 }
 
 func getBool(key string, fallback bool) bool {
@@ -442,7 +445,7 @@ func copyFile(src, dst string, mode os.FileMode) error {
 		}
 	}()
 
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode&0644)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode&0644)
 	if err != nil {
 		return err
 	}
@@ -455,10 +458,17 @@ func copyFile(src, dst string, mode os.FileMode) error {
 	return out.Close()
 }
 
-// applyNewFiles copies files from src to dst, skipping any that already exist
-// or match a protect glob. Returns the list of files actually copied.
-func applyNewFiles(cfg Config, src, dst string) ([]string, error) {
-	var copied []string
+type applyResult struct {
+	added   []string
+	updated []string
+}
+
+// applyNewFiles copies YAML files from src to dst. Files that don't exist yet
+// are added; files that exist with different content are updated; files with
+// identical content and files matching a protect glob are skipped.
+// Returns the added and updated file lists.
+func applyNewFiles(cfg Config, src, dst string) (applyResult, error) {
+	var res applyResult
 
 	err := filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -474,14 +484,10 @@ func applyNewFiles(cfg Config, src, dst string) ([]string, error) {
 
 		relSlash := filepath.ToSlash(rel)
 
-		// Directories are created on demand when a yaml file lands.
 		if info.IsDir() {
 			return nil
 		}
 
-		// Only sync CrowdSec configuration files. README, LICENSE, .env.example,
-		// protect.txt and anything else non-YAML stay in staging but are not
-		// applied to /etc/crowdsec.
 		ext := strings.ToLower(filepath.Ext(rel))
 		if ext != ".yaml" && ext != ".yml" {
 			log.Printf("not a yaml file, skipping: %s", relSlash)
@@ -499,10 +505,18 @@ func applyNewFiles(cfg Config, src, dst string) ([]string, error) {
 		}
 
 		target := filepath.Join(dst, rel)
+		existed := false
 
-		// Do not overwrite existing files.
 		if _, err := os.Stat(target); err == nil {
-			return nil
+			existed = true
+			equal, err := filesEqual(path, target)
+			if err != nil {
+				return err
+			}
+			if equal {
+				return nil
+			}
+			log.Printf("changed, updating: %s", relSlash)
 		} else if !os.IsNotExist(err) {
 			return err
 		}
@@ -513,11 +527,39 @@ func applyNewFiles(cfg Config, src, dst string) ([]string, error) {
 		if err := copyFile(path, target, info.Mode()); err != nil {
 			return err
 		}
-		copied = append(copied, relSlash)
+
+		if existed {
+			res.updated = append(res.updated, relSlash)
+		} else {
+			res.added = append(res.added, relSlash)
+		}
 		return nil
 	})
 
-	return copied, err
+	return res, err
+}
+func filesEqual(a, b string) (bool, error) {
+	fa, err := os.Stat(a)
+	if err != nil {
+		return false, err
+	}
+	fb, err := os.Stat(b)
+	if err != nil {
+		return false, err
+	}
+	if fa.Size() != fb.Size() {
+		return false, nil
+	}
+
+	ba, err := os.ReadFile(a)
+	if err != nil {
+		return false, err
+	}
+	bb, err := os.ReadFile(b)
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(ba, bb), nil
 }
 
 func validateCrowdSec(ctx context.Context, cfg Config) error {
@@ -537,14 +579,22 @@ func validateCrowdSec(ctx context.Context, cfg Config) error {
 
 func backupDir(src, dst string) error {
 	_ = os.RemoveAll(dst)
-	return exec.Command("cp", "-a", src, dst).Run()
+	out, err := exec.Command("cp", "-a", src, dst).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("cp -a %s %s: %w: %s", src, dst, err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 func restoreDir(backup, live string) error {
 	if err := os.RemoveAll(live); err != nil {
 		return err
 	}
-	return exec.Command("cp", "-a", backup, live).Run()
+	out, err := exec.Command("cp", "-a", backup, live).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("cp -a %s %s: %w: %s", backup, live, err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 func reloadCrowdSec(ctx context.Context, cfg Config) error {
@@ -607,8 +657,8 @@ func applyToCrowdSec(ctx context.Context, cfg Config) error {
 		log.Println("CROWDSEC_BACKUP=false, skipping backup")
 	}
 
-	// 3. Copy new files (never overwrite, never touch protected paths)
-	copied, err := applyNewFiles(cfg, src, cfg.CrowdSecDir)
+	// 3. Apply new and changed files (protected paths untouched)
+	result, err := applyNewFiles(cfg, src, cfg.CrowdSecDir)
 	if err != nil {
 		log.Printf("apply failed: %v", err)
 		if cfg.DoBackup {
@@ -623,12 +673,19 @@ func applyToCrowdSec(ctx context.Context, cfg Config) error {
 		return err
 	}
 
-	if len(copied) == 0 {
-		log.Println("No new files to apply")
+	if len(result.added) == 0 && len(result.updated) == 0 {
+		log.Println("No files to apply")
 		return nil
 	}
 
-	log.Printf("Applied %d new file(s): %v", len(copied), copied)
+	log.Printf("Applied %d new file(s), %d updated file(s)",
+		len(result.added), len(result.updated))
+	if len(result.added) > 0 {
+		log.Printf("  added: %v", result.added)
+	}
+	if len(result.updated) > 0 {
+		log.Printf("  updated: %v", result.updated)
+	}
 
 	// 4. Post-apply validation (skippable for dummy tests)
 	if cfg.CrowdSecMode != "none" {
@@ -651,9 +708,8 @@ func applyToCrowdSec(ctx context.Context, cfg Config) error {
 	// 5. Reload (optional)
 	if !cfg.DoRestart {
 		log.Println("CROWDSEC_RESTART=false, skipping reload")
-		// still notify — files were applied even if reload is skipped
 		if cfg.NotifyOnNewScenario {
-			notifyNewScenarios(cfg, copied)
+			notifyScenarios(cfg, result)
 		}
 		return nil
 	}
@@ -661,7 +717,7 @@ func applyToCrowdSec(ctx context.Context, cfg Config) error {
 	if cfg.CrowdSecMode == "none" {
 		log.Println("CrowdSec mode=none, skipping reload")
 		if cfg.NotifyOnNewScenario {
-			notifyNewScenarios(cfg, copied)
+			notifyScenarios(cfg, result)
 		}
 		return nil
 	}
@@ -679,9 +735,8 @@ func applyToCrowdSec(ctx context.Context, cfg Config) error {
 
 	log.Println("CrowdSec reloaded with new configuration")
 
-	// Notify only after everything succeeded
 	if cfg.NotifyOnNewScenario {
-		notifyNewScenarios(cfg, copied)
+		notifyScenarios(cfg, result)
 	}
 	return nil
 }
@@ -816,34 +871,64 @@ func sendNotification(cfg Config, subject, body string) {
 // Notifier Helper
 
 func isScenario(rel string) bool {
-	return strings.HasPrefix(filepath.ToSlash(rel), "scenarios/")
+	rel = filepath.ToSlash(rel)
+	rel = strings.TrimPrefix(rel, "crowdsec/")
+	return strings.HasPrefix(rel, "scenarios/")
 }
 
-func notifyNewScenarios(cfg Config, copied []string) {
-	var scenarios []string
-	for _, f := range copied {
+func notifyScenarios(cfg Config, result applyResult) {
+	var addedScenarios, updatedScenarios []string
+	for _, f := range result.added {
 		if isScenario(f) {
-			scenarios = append(scenarios, f)
+			addedScenarios = append(addedScenarios, f)
 		}
 	}
-	if len(scenarios) == 0 {
+	for _, f := range result.updated {
+		if isScenario(f) {
+			updatedScenarios = append(updatedScenarios, f)
+		}
+	}
+	if len(addedScenarios) == 0 && len(updatedScenarios) == 0 {
 		return
 	}
 
-	subject := fmt.Sprintf("%d new CrowdSec scenario(s) synced", len(scenarios))
+	var subject string
+	switch {
+	case len(addedScenarios) > 0 && len(updatedScenarios) > 0:
+		subject = fmt.Sprintf("CrowdSec: %d new, %d updated scenario(s) synced",
+			len(addedScenarios), len(updatedScenarios))
+	case len(addedScenarios) > 0:
+		subject = fmt.Sprintf("%d new CrowdSec scenario(s) synced", len(addedScenarios))
+	default:
+		subject = fmt.Sprintf("%d CrowdSec scenario(s) updated", len(updatedScenarios))
+	}
+
 	var b strings.Builder
 	b.WriteString("Applied to CrowdSec:\n\n")
-	for _, s := range scenarios {
-		b.WriteString("- ")
-		b.WriteString(s)
-		b.WriteString("\n")
+	if len(addedScenarios) > 0 {
+		b.WriteString("New:\n")
+		for _, s := range addedScenarios {
+			b.WriteString("- ")
+			b.WriteString(s)
+			b.WriteString("\n")
+		}
+	}
+	if len(updatedScenarios) > 0 {
+		if len(addedScenarios) > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString("Updated:\n")
+		for _, s := range updatedScenarios {
+			b.WriteString("- ")
+			b.WriteString(s)
+			b.WriteString("\n")
+		}
 	}
 
 	sendNotification(cfg, subject, b.String())
 }
 
 // Validate notifier configuration
-
 func validateNotifierConfig(cfg Config) error {
 	// Always validate the type — even if notifications are currently off,
 	// so a typo surfaces now rather than when you flip the switch later.
