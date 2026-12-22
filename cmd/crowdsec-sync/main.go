@@ -2,11 +2,15 @@ package main
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -36,6 +40,17 @@ type Config struct {
 
 	DoBackup  bool
 	DoRestart bool
+
+	NotifierType        string
+	GotifyURL           string
+	GotifyToken         string
+	GotifyPriority      int
+	NtfyUrl             string
+	NtfyTopic           string
+	NtfyAuthToken       string
+	NtfyPriority        int
+	NotifyOnNewScenario bool
+	NotifyOnSyncError   bool
 }
 
 func loadConfig() Config {
@@ -57,6 +72,17 @@ func loadConfig() Config {
 		ProtectGlobs: loadProtectList(getEnv("CROWDSEC_PROTECT_FILE", "")),
 		DoBackup:     getBool("CROWDSEC_BACKUP", true),
 		DoRestart:    getBool("CROWDSEC_RESTART", true),
+
+		NotifyOnNewScenario: getBool("NOTIFY_ON_NEW_SCENARIO", false),
+		NotifyOnSyncError:   getBool("NOTIFY_ON_SYNC_ERROR", false),
+		NotifierType:        getEnv("NOTIFIER_TYPE", "gotify"), // gotify or ntfy
+		GotifyURL:           getEnv("GOTIFY_URL", ""),
+		GotifyToken:         getEnv("GOTIFY_TOKEN", ""),
+		GotifyPriority:      getInt("GOTIFY_PRIORITY", 5),
+		NtfyUrl:             getEnv("NTFY_URL", "https://ntfy.sh"),
+		NtfyTopic:           getEnv("NTFY_TOPIC", ""),
+		NtfyAuthToken:       getEnv("NTFY_AUTH_TOKEN", ""),
+		NtfyPriority:        getInt("NTFY_PRIORITY", 5),
 	}
 }
 
@@ -65,6 +91,15 @@ func getEnv(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func getInt(key string, def int) int {
+	if v := os.Getenv(key); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return def
 }
 
 func getBool(key string, fallback bool) bool {
@@ -346,7 +381,11 @@ func syncFiles(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(tempDir)
+	defer func() {
+		if err := os.RemoveAll(tempDir); err != nil {
+			log.Printf("warning: could not remove temp dir %s: %v", tempDir, err)
+		}
+	}()
 
 	log.Println("Exporting repository contents...")
 	if err := extractArchive(ctx, cfg, tempDir); err != nil {
@@ -397,14 +436,20 @@ func copyFile(src, dst string, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	defer in.Close()
+	defer func() {
+		if err := in.Close(); err != nil {
+			log.Printf("warning: closing %s: %v", src, err)
+		}
+	}()
 
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode&0644)
 	if err != nil {
 		return err
 	}
 	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
+		if closeErr := out.Close(); closeErr != nil {
+			log.Printf("warning: closing %s: %v", dst, closeErr)
+		}
 		return err
 	}
 	return out.Close()
@@ -606,11 +651,18 @@ func applyToCrowdSec(ctx context.Context, cfg Config) error {
 	// 5. Reload (optional)
 	if !cfg.DoRestart {
 		log.Println("CROWDSEC_RESTART=false, skipping reload")
+		// still notify — files were applied even if reload is skipped
+		if cfg.NotifyOnNewScenario {
+			notifyNewScenarios(cfg, copied)
+		}
 		return nil
 	}
 
 	if cfg.CrowdSecMode == "none" {
 		log.Println("CrowdSec mode=none, skipping reload")
+		if cfg.NotifyOnNewScenario {
+			notifyNewScenarios(cfg, copied)
+		}
 		return nil
 	}
 
@@ -626,6 +678,11 @@ func applyToCrowdSec(ctx context.Context, cfg Config) error {
 	}
 
 	log.Println("CrowdSec reloaded with new configuration")
+
+	// Notify only after everything succeeded
+	if cfg.NotifyOnNewScenario {
+		notifyNewScenarios(cfg, copied)
+	}
 	return nil
 }
 
@@ -647,8 +704,186 @@ func synchronise(ctx context.Context, cfg Config) error {
 	return nil
 }
 
+// Send Notifications
+
+// shared HTTP client (connection reuse + single timeout)
+var httpClient = &http.Client{
+	Timeout: 10 * time.Second,
+	Transport: &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		DialContext:         (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		MaxIdleConns:        100,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
+		ForceAttemptHTTP2:   true,
+	},
+}
+
+// --- Notifiers ---
+func sendGotify(subject, body string, cfg Config) {
+	payload := map[string]interface{}{
+		"title":    subject,
+		"message":  body,
+		"priority": cfg.GotifyPriority,
+	}
+	jsonData, err := json.Marshal(payload)
+	if err != nil {
+		log.Println("[Gotify] Marshal error:", err)
+		return
+	}
+	base := strings.TrimRight(cfg.GotifyURL, "/")
+	url := fmt.Sprintf("%s/message?token=%s", base, cfg.GotifyToken)
+	req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonData))
+	if err != nil {
+		log.Println("[Gotify] Request creation error:", err)
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		log.Println("[Gotify] Send error:", err)
+		return
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		if err := resp.Body.Close(); err != nil {
+			log.Printf("[gotify] warning: closing response body: %v", err)
+		}
+	}()
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		log.Println("[Gotify] Notification sent")
+	} else {
+		log.Println("[Gotify] Server returned:", resp.Status)
+	}
+}
+
+func sendNtfy(subject, body string, cfg Config) {
+	base := strings.TrimRight(cfg.NtfyUrl, "/")
+	url := fmt.Sprintf("%s/%s", base, cfg.NtfyTopic)
+
+	req, err := http.NewRequest("POST", url, strings.NewReader(body))
+	if err != nil {
+		log.Println("[ntfy] Request creation error:", err)
+		return
+	}
+
+	req.Header.Set("Content-Type", "text/plain")
+	req.Header.Set("Title", subject)
+	req.Header.Set("Priority", strconv.Itoa(cfg.NtfyPriority))
+	if cfg.NtfyAuthToken != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.NtfyAuthToken)
+	}
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		log.Println("[ntfy] Send error:", err)
+		return
+	}
+
+	defer func() {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		if err := resp.Body.Close(); err != nil {
+			log.Printf("[ntfy] warning: closing response body: %v", err)
+		}
+	}()
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		log.Println("[ntfy] Notification sent")
+	} else {
+		log.Println("[ntfy] Server returned:", resp.Status)
+	}
+}
+
+func sendNotification(cfg Config, subject, body string) {
+	switch cfg.NotifierType {
+	case "ntfy":
+		if cfg.NtfyUrl == "" || cfg.NtfyTopic == "" {
+			log.Println("[ntfy] misconfigured: NTFY_URL or NTFY_TOPIC is empty, skipping notification")
+			return
+		}
+		sendNtfy(subject, body, cfg)
+	default:
+		if cfg.GotifyURL == "" || cfg.GotifyToken == "" {
+			log.Println("[gotify] misconfigured: GOTIFY_URL or GOTIFY_TOKEN is empty, skipping notification")
+			return
+		}
+		sendGotify(subject, body, cfg)
+	}
+}
+
+// Notifier Helper
+
+func isScenario(rel string) bool {
+	return strings.HasPrefix(filepath.ToSlash(rel), "scenarios/")
+}
+
+func notifyNewScenarios(cfg Config, copied []string) {
+	var scenarios []string
+	for _, f := range copied {
+		if isScenario(f) {
+			scenarios = append(scenarios, f)
+		}
+	}
+	if len(scenarios) == 0 {
+		return
+	}
+
+	subject := fmt.Sprintf("%d new CrowdSec scenario(s) synced", len(scenarios))
+	var b strings.Builder
+	b.WriteString("Applied to CrowdSec:\n\n")
+	for _, s := range scenarios {
+		b.WriteString("- ")
+		b.WriteString(s)
+		b.WriteString("\n")
+	}
+
+	sendNotification(cfg, subject, b.String())
+}
+
+// Validate notifier configuration
+
+func validateNotifierConfig(cfg Config) error {
+	// Always validate the type — even if notifications are currently off,
+	// so a typo surfaces now rather than when you flip the switch later.
+	switch cfg.NotifierType {
+	case "gotify", "ntfy":
+		// ok
+	default:
+		return fmt.Errorf("unknown NOTIFIER_TYPE %q (expected gotify or ntfy)", cfg.NotifierType)
+	}
+
+	if !cfg.NotifyOnNewScenario && !cfg.NotifyOnSyncError {
+		return nil
+	}
+
+	switch cfg.NotifierType {
+	case "gotify":
+		if cfg.GotifyURL == "" {
+			return fmt.Errorf("NOTIFIER_TYPE=gotify requires GOTIFY_URL")
+		}
+		if cfg.GotifyToken == "" {
+			return fmt.Errorf("NOTIFIER_TYPE=gotify requires GOTIFY_TOKEN")
+		}
+	case "ntfy":
+		if cfg.NtfyUrl == "" {
+			return fmt.Errorf("NOTIFIER_TYPE=ntfy requires NTFY_URL")
+		}
+		if cfg.NtfyTopic == "" {
+			return fmt.Errorf("NOTIFIER_TYPE=ntfy requires NTFY_TOPIC")
+		}
+	}
+
+	return nil
+}
+
 func main() {
 	cfg := loadConfig()
+
+	if err := validateNotifierConfig(cfg); err != nil {
+		log.Fatalf("Notifier configuration invalid: %v", err)
+	}
 
 	log.Println("CrowdSec TLSFP configuration synchroniser")
 	log.Printf("Repository: %s", cfg.Repository)
@@ -666,6 +901,11 @@ func main() {
 	if cfg.SyncOnStart {
 		if err := synchronise(ctx, cfg); err != nil && ctx.Err() == nil {
 			log.Printf("Initial synchronisation failed: %v", err)
+			if cfg.NotifyOnSyncError {
+				sendNotification(cfg,
+					"CrowdSec sync failed (initial)",
+					err.Error())
+			}
 		}
 	}
 
@@ -680,6 +920,11 @@ func main() {
 		case <-ticker.C:
 			if err := synchronise(ctx, cfg); err != nil && ctx.Err() == nil {
 				log.Printf("Synchronisation failed: %v", err)
+				if cfg.NotifyOnSyncError {
+					sendNotification(cfg,
+						"CrowdSec sync failed",
+						err.Error())
+				}
 			}
 		}
 	}

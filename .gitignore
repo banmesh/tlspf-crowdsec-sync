@@ -101,10 +101,9 @@ fabric.properties
 go.work
 go.work.sum
 
-# env file
-.env
 
 /data/
+/crowdsec-sync
 .idea/
 .vscode/
 *.iml
